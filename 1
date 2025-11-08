@@ -1,0 +1,198 @@
+# ============================================================
+# ML pipeline for plants1.xlsx  (ALL regression)
+#  • Inputs:  A..AZ (features, A may be categorical)
+#  • Outputs: BA..BP (regression targets)
+#  • Cleans numerics, encodes categoricals, drops constant features
+#  • Winsorizes inputs, removes extreme outliers (3×IQR)
+#  • XGBoost regressors for each output
+#  • SHAP plots per target, plus overall top-10 feature distributions
+# ============================================================
+
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib as mpl
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import r2_score, mean_absolute_error
+from xgboost import XGBRegressor
+import shap
+
+# -----------------------
+# Config
+# -----------------------
+RANDOM_STATE = 42
+N_JOBS = -1
+TOP_N = 10
+
+# -----------------------
+# Load Excel
+# -----------------------
+df = pd.read_excel(
+    r"D:\OneDrive - University College London\1Projects\Environ ML\Grass\plants1.xlsx",
+    sheet_name="1",
+    header=1
+)
+print(f"Loaded dataframe: {df.shape}")
+
+# -----------------------
+# Helper functions
+# -----------------------
+_NUM_PATTERN_STR = r'([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)'
+_NULL_TOKENS = {'nan', 'NaN', 'NA', 'N/A', 'nd', 'ND', '', '-', '—', 'None', 'null'}
+
+def clean_numeric_df(df_in):
+    out = pd.DataFrame(index=df_in.index)
+    for c in df_in.columns:
+        s = df_in[c]
+        if np.issubdtype(s.dtype, np.number):
+            out[c] = s.astype(float)
+            continue
+        s = s.astype(str).replace("nan", np.nan)
+        def _nullify(v):
+            if v is None: return np.nan
+            vs = str(v).strip()
+            return np.nan if vs.lower() in _NULL_TOKENS else vs
+        s = s.apply(_nullify).astype(str)
+        s = (s.str.replace(r'[\[\]\(\)\{\}]', '', regex=True)
+               .str.replace(',', '', regex=True)
+               .str.replace(r'^[<>]\s*', '', regex=True)
+               .str.strip())
+        num = s.str.extract(_NUM_PATTERN_STR, expand=False)
+        out[c] = pd.to_numeric(num, errors="coerce")
+    return out
+
+def fit_medians(X): return X.median(numeric_only=True)
+def apply_medians(X, med): 
+    Xf = X.copy()
+    for c in med.index:
+        if c in Xf.columns: Xf[c] = Xf[c].fillna(med[c])
+    return Xf
+
+def fit_iqr_caps(X, whisker=1.5):
+    q1, q3 = X.quantile(0.25), X.quantile(0.75)
+    iqr = q3 - q1
+    return q1 - whisker*iqr, q3 + whisker*iqr
+
+def apply_caps(X, lower, upper):
+    Xf = X.copy()
+    for c in lower.index:
+        if c in Xf.columns:
+            Xf[c] = Xf[c].clip(lower[c], upper[c])
+    return Xf
+
+def row_keep_within_caps(X, lower, upper):
+    valid_cols = [c for c in lower.index if c in X.columns]
+    if not valid_cols: return pd.Series(True, index=X.index)
+    return (X[valid_cols].ge(lower[valid_cols]) & X[valid_cols].le(upper[valid_cols])).all(axis=1)
+
+def _shap_to_2d(sv):
+    if isinstance(sv, list):
+        arrs = [np.asarray(a) for a in sv]
+        sv3 = np.stack(arrs, axis=2)
+        return sv3.mean(axis=2)
+    sv = np.asarray(sv)
+    return sv if sv.ndim==2 else sv.mean(axis=2)
+
+def shap_two_panel(X_test, shap_vals, title, top_n=10):
+    sv = _shap_to_2d(shap_vals)
+    med_abs = np.median(np.abs(sv), axis=0)
+    order = np.argsort(med_abs)[::-1][:top_n]
+    feats = np.array(X_test.columns)[order]
+    X_ord = X_test[feats]; sv_ord = sv[:, order]
+    y_pos = np.arange(top_n)[::-1]
+    fig,(a1,a2)=plt.subplots(1,2,figsize=(12,6),dpi=200,gridspec_kw={'width_ratios':[1,2]},sharey=True)
+    a1.barh(y_pos, med_abs[order][::-1], color='gray'); a1.set_yticks(y_pos)
+    a1.set_yticklabels(feats[::-1]); a1.set_title('Median |SHAP|')
+    cmap=mpl.cm.coolwarm
+    flat=sv_ord.ravel(); m=np.nanmedian(np.abs(flat)); mad=np.nanmedian(np.abs(np.abs(flat)-m))+1e-12
+    xlim=m+6*mad
+    for i in range(top_n):
+        vals=sv_ord[:,i]; fvals=X_ord.iloc[:,i]
+        vmin,vmax=np.nanmin(fvals),np.nanmax(fvals); span=vmax-vmin if vmax>vmin else 1
+        colors=cmap((fvals-vmin)/span)
+        jitter=(np.random.rand(len(vals))-0.5)*0.25
+        a2.scatter(vals,np.full_like(vals,y_pos[::-1][i])+jitter,s=10,alpha=0.6,color=colors,edgecolors='none')
+    a2.axvline(0,color='k',lw=0.8); a2.set_xlim(-xlim,xlim); a2.set_title('SHAP summary')
+    fig.suptitle(title); fig.tight_layout(); plt.show()
+
+def plot_pred_vs_actual(y_true, y_pred, name):
+    r2,mae=r2_score(y_true,y_pred),mean_absolute_error(y_true,y_pred)
+    plt.figure(figsize=(5,4),dpi=200)
+    plt.scatter(y_true,y_pred,s=18,alpha=0.7)
+    lim=[min(y_true.min(),y_pred.min()),max(y_true.max(),y_pred.max())]
+    plt.plot(lim,lim,'k--',lw=1)
+    plt.title(f"{name}\nR²={r2:.2f}, MAE={mae:.2f}")
+    plt.xlabel("Actual"); plt.ylabel("Predicted"); plt.tight_layout(); plt.show()
+
+# -----------------------
+# Split columns: A..AZ inputs, BA..BP outputs
+# -----------------------
+X_raw = df.iloc[:, 0:52]      # A..AZ inputs
+Y_raw = df.iloc[:, 52:68]     # BA..BP outputs
+
+# Encode categorical if needed
+if X_raw.select_dtypes(include="object").shape[1] > 0:
+    X_raw = pd.get_dummies(X_raw, drop_first=True)
+    print(f"Categorical inputs encoded -> new shape {X_raw.shape}")
+
+# Clean numerics for numeric parts
+X = clean_numeric_df(X_raw)
+Y = clean_numeric_df(Y_raw)
+
+# Drop constant features
+const_cols=[c for c in X.columns if X[c].nunique(dropna=True)<=1]
+if const_cols:
+    print(f"Dropping constant inputs: {const_cols}")
+    X=X.drop(columns=const_cols)
+
+# -----------------------
+# Regression loop
+# -----------------------
+overall=None; totals=[]
+for target in Y.columns:
+    y=Y[target].dropna()
+    mask=y.index
+    X_sub=X.loc[mask].dropna(axis=1, how="all")
+    if len(y)<60: 
+        print(f"Skipping {target}, insufficient samples."); continue
+    Xtr,Xte,ytr,yte=train_test_split(X_sub,y,test_size=0.3,random_state=RANDOM_STATE)
+    med=fit_medians(Xtr); Xtr=apply_medians(Xtr,med); Xte=apply_medians(Xte,med)
+    std=Xtr.std(); zero=std[(~np.isfinite(std))|(std==0)].index
+    if len(zero): Xtr=Xtr.drop(columns=zero); Xte=Xte.drop(columns=[c for c in zero if c in Xte.columns])
+    low,up=fit_iqr_caps(Xtr,1.5); Xtr=apply_caps(Xtr,low,up); Xte=apply_caps(Xte,low,up)
+    low3,up3=fit_iqr_caps(Xtr,3.0); keep=row_keep_within_caps(Xtr,low3,up3)
+    Xtr=Xtr.loc[keep]; ytr=ytr.loc[keep]
+    model=XGBRegressor(objective="reg:squarederror",tree_method="hist",
+                       n_estimators=1000,max_depth=4,learning_rate=0.1,
+                       subsample=0.85,colsample_bytree=0.75,min_child_weight=3,
+                       random_state=RANDOM_STATE,n_jobs=N_JOBS)
+    model.fit(Xtr,ytr)
+    yp=model.predict(Xte)
+    r2,mae=r2_score(yte,yp),mean_absolute_error(yte,yp)
+    print(f"{target}: R²={r2:.2f}, MAE={mae:.2f}")
+    if "total" in target.lower(): totals.append((target,yte,yp))
+    expl=shap.TreeExplainer(model); sv=expl.shap_values(Xte)
+    shap_two_panel(Xte,sv,f"{target} — Top {TOP_N} Features")
+    sv2=_shap_to_2d(sv); medabs=np.median(np.abs(sv2),axis=0)
+    ser=pd.Series(medabs,index=Xte.columns)
+    overall=ser if overall is None else overall.add(ser,fill_value=0)
+
+# -----------------------
+# Aggregate importance
+# -----------------------
+if overall is not None:
+    overall=(overall/len(Y.columns)).sort_values(ascending=False)
+    print("\nOverall top-10 features:")
+    for i,(f,v) in enumerate(overall.head(10).items(),1):
+        print(f"{i}. {f}: {v:.4f}")
+
+# -----------------------
+# Optional scatter plots for totals
+# -----------------------
+for name,y_true,y_pred in totals:
+    plot_pred_vs_actual(y_true,y_pred,name)
+
+print("\nDone.")
